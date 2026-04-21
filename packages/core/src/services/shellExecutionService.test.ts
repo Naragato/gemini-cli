@@ -19,6 +19,7 @@ import type { Readable } from 'node:stream';
 import { type ChildProcess } from 'node:child_process';
 import {
   ShellExecutionService,
+  type ActivePty,
   type ShellOutputEvent,
   type ShellExecutionConfig,
 } from './shellExecutionService.js';
@@ -489,6 +490,7 @@ describe('ShellExecutionService', () => {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           headlessTerminal: mockHeadlessTerminal as any,
           command: 'some-command',
+          createdAt: 0,
         });
     });
 
@@ -1239,6 +1241,301 @@ describe('ShellExecutionService', () => {
       expect(result.error).toBeTruthy();
       // The catch block must call destroy() on spawnedPty to prevent fd leak
       expect(destroySpy).toHaveBeenCalled();
+    });
+  });
+
+  describe('PTY cap enforcement', () => {
+    const PTY_CAP_ERROR_MESSAGE =
+      'Cannot start a new interactive shell: the maximum number of concurrent PTY-backed terminals has been reached and reaping the oldest terminals did not free a slot. Close existing interactive shells or increase tools.shell.maxInteractiveTerminals and tools.shell.reapOldestInteractiveTerminals in your settings.';
+
+    const SEED_PID_FIRST = 100;
+    const SEED_PID_SECOND = 200;
+    const SEED_PID_THIRD = 300;
+    const SEED_PID_FOURTH = 400;
+
+    const SEED_CREATED_AT_FIRST = 1000;
+    const SEED_CREATED_AT_SECOND = 2000;
+    const SEED_CREATED_AT_THIRD = 3000;
+    const SEED_CREATED_AT_FOURTH = 4000;
+
+    const SPAWNED_PID_FIRST = 55_501;
+    const SPAWNED_PID_SECOND = 55_502;
+    const SPAWNED_PID_THIRD = 55_503;
+
+    const makeSeededPtyStub = (): {
+      entry: ActivePty;
+      destroy: Mock;
+      dispose: Mock;
+    } => {
+      const destroy = vi.fn();
+      const dispose = vi.fn();
+      const entry: ActivePty = {
+        ptyProcess: {
+          destroy,
+          kill: vi.fn(),
+          onData: vi.fn(),
+          onExit: vi.fn(),
+          write: vi.fn(),
+          resize: vi.fn(),
+          pid: 0,
+        } as unknown as ActivePty['ptyProcess'],
+        headlessTerminal: {
+          dispose,
+        } as unknown as ActivePty['headlessTerminal'],
+        command: 'seeded',
+        createdAt: 0,
+      };
+      return { entry, destroy, dispose };
+    };
+
+    const seedEntry = (
+      pid: number,
+      createdAt: number,
+    ): { destroy: Mock; dispose: Mock } => {
+      const { entry, destroy, dispose } = makeSeededPtyStub();
+      entry.createdAt = createdAt;
+      ShellExecutionService.seedActivePtyForTest(pid, entry);
+      return { destroy, dispose };
+    };
+
+    const configWithCap = (
+      max: number | undefined,
+      reap: number | undefined,
+    ): ShellExecutionConfig => ({
+      ...shellExecutionConfig,
+      maxInteractiveTerminals: max,
+      reapOldestInteractiveTerminals: reap,
+    });
+
+    const makeSpawnableMockPty = (pid: number) => {
+      const pty = new EventEmitter() as EventEmitter & {
+        pid: number;
+        kill: Mock;
+        onData: Mock;
+        onExit: Mock;
+        write: Mock;
+        resize: Mock;
+        destroy: Mock;
+      };
+      pty.pid = pid;
+      pty.kill = vi.fn();
+      pty.onData = vi.fn();
+      pty.onExit = vi.fn();
+      pty.write = vi.fn();
+      pty.resize = vi.fn();
+      pty.destroy = vi.fn();
+      return pty;
+    };
+
+    const exitSpawnedPty = (spawned: { onExit: Mock }): void => {
+      const handlers = spawned.onExit.mock.calls;
+      if (handlers.length > 0) {
+        handlers[0][0]({ exitCode: 0, signal: null });
+      }
+    };
+
+    it('proceeds without reaping when below the cap', async () => {
+      mockSerializeTerminalToObject.mockReturnValue(
+        createMockSerializeTerminalToObjectReturnValue(''),
+      );
+      const spawned = makeSpawnableMockPty(SPAWNED_PID_FIRST);
+      mockPtySpawn.mockReturnValueOnce(spawned);
+
+      const handle = await ShellExecutionService.execute(
+        'whoami',
+        '/test/dir',
+        onOutputEventMock,
+        new AbortController().signal,
+        true,
+        configWithCap(3, 1),
+      );
+      await new Promise((resolve) => process.nextTick(resolve));
+
+      expect(mockPtySpawn).toHaveBeenCalledTimes(1);
+      expect(ShellExecutionService['activePtys'].size).toBe(1);
+
+      exitSpawnedPty(spawned);
+      await handle.result;
+    });
+
+    it('reaps the oldest entry when the cap would be exceeded', async () => {
+      mockSerializeTerminalToObject.mockReturnValue(
+        createMockSerializeTerminalToObjectReturnValue(''),
+      );
+      const oldest = seedEntry(SEED_PID_FIRST, SEED_CREATED_AT_FIRST);
+      const newer = seedEntry(SEED_PID_SECOND, SEED_CREATED_AT_SECOND);
+      const spawned = makeSpawnableMockPty(SPAWNED_PID_FIRST);
+      mockPtySpawn.mockReturnValueOnce(spawned);
+
+      const handle = await ShellExecutionService.execute(
+        'whoami',
+        '/test/dir',
+        onOutputEventMock,
+        new AbortController().signal,
+        true,
+        configWithCap(2, 1),
+      );
+      await new Promise((resolve) => process.nextTick(resolve));
+
+      expect(oldest.destroy).toHaveBeenCalledTimes(1);
+      expect(oldest.dispose).toHaveBeenCalledTimes(1);
+      expect(newer.destroy).not.toHaveBeenCalled();
+      expect(newer.dispose).not.toHaveBeenCalled();
+      expect(ShellExecutionService['activePtys'].has(SEED_PID_FIRST)).toBe(
+        false,
+      );
+      expect(ShellExecutionService['activePtys'].has(SEED_PID_SECOND)).toBe(
+        true,
+      );
+      expect(ShellExecutionService['activePtys'].has(SPAWNED_PID_FIRST)).toBe(
+        true,
+      );
+      expect(ShellExecutionService['activePtys'].size).toBe(2);
+
+      exitSpawnedPty(spawned);
+      await handle.result;
+    });
+
+    it('reaps multiple oldest entries to fit under the cap', async () => {
+      mockSerializeTerminalToObject.mockReturnValue(
+        createMockSerializeTerminalToObjectReturnValue(''),
+      );
+      const first = seedEntry(SEED_PID_FIRST, SEED_CREATED_AT_FIRST);
+      const second = seedEntry(SEED_PID_SECOND, SEED_CREATED_AT_SECOND);
+      const third = seedEntry(SEED_PID_THIRD, SEED_CREATED_AT_THIRD);
+      const fourth = seedEntry(SEED_PID_FOURTH, SEED_CREATED_AT_FOURTH);
+      const spawned = makeSpawnableMockPty(SPAWNED_PID_FIRST);
+      mockPtySpawn.mockReturnValueOnce(spawned);
+
+      const handle = await ShellExecutionService.execute(
+        'whoami',
+        '/test/dir',
+        onOutputEventMock,
+        new AbortController().signal,
+        true,
+        configWithCap(3, 2),
+      );
+      await new Promise((resolve) => process.nextTick(resolve));
+
+      expect(first.destroy).toHaveBeenCalledTimes(1);
+      expect(second.destroy).toHaveBeenCalledTimes(1);
+      expect(third.destroy).not.toHaveBeenCalled();
+      expect(fourth.destroy).not.toHaveBeenCalled();
+      expect(ShellExecutionService['activePtys'].has(SEED_PID_FIRST)).toBe(
+        false,
+      );
+      expect(ShellExecutionService['activePtys'].has(SEED_PID_SECOND)).toBe(
+        false,
+      );
+      expect(ShellExecutionService['activePtys'].has(SEED_PID_THIRD)).toBe(
+        true,
+      );
+      expect(ShellExecutionService['activePtys'].has(SEED_PID_FOURTH)).toBe(
+        true,
+      );
+      expect(ShellExecutionService['activePtys'].has(SPAWNED_PID_FIRST)).toBe(
+        true,
+      );
+      expect(ShellExecutionService['activePtys'].size).toBe(3);
+
+      exitSpawnedPty(spawned);
+      await handle.result;
+    });
+
+    it('rejects when reaping cannot free a slot', async () => {
+      const first = seedEntry(SEED_PID_FIRST, SEED_CREATED_AT_FIRST);
+      const second = seedEntry(SEED_PID_SECOND, SEED_CREATED_AT_SECOND);
+      const third = seedEntry(SEED_PID_THIRD, SEED_CREATED_AT_THIRD);
+
+      await expect(
+        ShellExecutionService.execute(
+          'whoami',
+          '/test/dir',
+          onOutputEventMock,
+          new AbortController().signal,
+          true,
+          configWithCap(3, 0),
+        ),
+      ).rejects.toThrow(PTY_CAP_ERROR_MESSAGE);
+
+      expect(mockPtySpawn).not.toHaveBeenCalled();
+      expect(first.destroy).not.toHaveBeenCalled();
+      expect(second.destroy).not.toHaveBeenCalled();
+      expect(third.destroy).not.toHaveBeenCalled();
+      expect(ShellExecutionService['activePtys'].size).toBe(3);
+    });
+
+    it('does not reap when a slot has been released since the last spawn', async () => {
+      mockSerializeTerminalToObject.mockReturnValue(
+        createMockSerializeTerminalToObjectReturnValue(''),
+      );
+
+      const spawnedFirst = makeSpawnableMockPty(SPAWNED_PID_FIRST);
+      const spawnedSecond = makeSpawnableMockPty(SPAWNED_PID_SECOND);
+      const spawnedThird = makeSpawnableMockPty(SPAWNED_PID_THIRD);
+      mockPtySpawn
+        .mockReturnValueOnce(spawnedFirst)
+        .mockReturnValueOnce(spawnedSecond)
+        .mockReturnValueOnce(spawnedThird);
+
+      const config = configWithCap(2, 1);
+
+      await ShellExecutionService.execute(
+        'first',
+        '/test/dir',
+        onOutputEventMock,
+        new AbortController().signal,
+        true,
+        config,
+      );
+      await new Promise((resolve) => process.nextTick(resolve));
+
+      const handleTwo = await ShellExecutionService.execute(
+        'second',
+        '/test/dir',
+        onOutputEventMock,
+        new AbortController().signal,
+        true,
+        config,
+      );
+      await new Promise((resolve) => process.nextTick(resolve));
+
+      expect(ShellExecutionService['activePtys'].size).toBe(2);
+
+      const cleanupPtyEntry = (
+        ShellExecutionService as unknown as {
+          cleanupPtyEntry: (pid: number) => void;
+        }
+      ).cleanupPtyEntry.bind(ShellExecutionService);
+      cleanupPtyEntry(SPAWNED_PID_FIRST);
+      expect(ShellExecutionService['activePtys'].size).toBe(1);
+
+      const seededBeforeThird = ShellExecutionService['activePtys'].size;
+
+      const handleThree = await ShellExecutionService.execute(
+        'third',
+        '/test/dir',
+        onOutputEventMock,
+        new AbortController().signal,
+        true,
+        config,
+      );
+      await new Promise((resolve) => process.nextTick(resolve));
+
+      expect(seededBeforeThird).toBe(1);
+      expect(spawnedSecond.destroy).not.toHaveBeenCalled();
+      expect(ShellExecutionService['activePtys'].has(SPAWNED_PID_SECOND)).toBe(
+        true,
+      );
+      expect(ShellExecutionService['activePtys'].has(SPAWNED_PID_THIRD)).toBe(
+        true,
+      );
+      expect(ShellExecutionService['activePtys'].size).toBe(2);
+
+      exitSpawnedPty(spawnedSecond);
+      exitSpawnedPty(spawnedThird);
+      await handleTwo.result;
+      await handleThree.result;
     });
   });
 });

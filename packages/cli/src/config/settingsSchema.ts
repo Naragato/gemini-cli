@@ -1637,6 +1637,26 @@ const SETTINGS_SCHEMA = {
               'Enable shell output efficiency optimizations for better performance.',
             showInDialog: false,
           },
+          maxInteractiveTerminals: {
+            type: 'number',
+            label: 'Max Interactive Terminals',
+            category: 'Tools',
+            requiresRestart: false,
+            default: 25,
+            description:
+              'Maximum number of concurrent PTY-backed interactive shell terminals. When this cap would be exceeded, the oldest terminals are reaped before the new one is spawned. Applies only to interactive PTY runs; non-interactive child-process fallback is unaffected.',
+            showInDialog: false,
+          },
+          reapOldestInteractiveTerminals: {
+            type: 'number',
+            label: 'Reap Oldest Interactive Terminals',
+            category: 'Tools',
+            requiresRestart: false,
+            default: 10,
+            description:
+              'Number of oldest PTY-backed interactive terminals to reap when the maximum interactive terminals cap is reached. If reaping does not bring the count below the cap, the new shell invocation fails.',
+            showInDialog: false,
+          },
         },
       },
 

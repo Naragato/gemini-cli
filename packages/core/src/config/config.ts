@@ -466,6 +466,9 @@ export {
 
 export const DEFAULT_TRUNCATE_TOOL_OUTPUT_THRESHOLD = 40_000;
 
+export const DEFAULT_MAX_INTERACTIVE_TERMINALS = 25;
+export const DEFAULT_REAP_OLDEST_INTERACTIVE_TERMINALS = 10;
+
 export class MCPServerConfig {
   constructor(
     // For stdio transport
@@ -682,6 +685,8 @@ export interface ConfigParameters {
   maxAttempts?: number;
   enableShellOutputEfficiency?: boolean;
   shellToolInactivityTimeout?: number;
+  maxInteractiveTerminals?: number;
+  reapOldestInteractiveTerminals?: number;
   fakeResponses?: string;
   recordResponses?: string;
   ptyInfo?: string;
@@ -910,6 +915,8 @@ export class Config implements McpContext, AgentLoopContext {
   private readonly maxAttempts: number;
   private readonly enableShellOutputEfficiency: boolean;
   private readonly shellToolInactivityTimeout: number;
+  private readonly maxInteractiveTerminals: number;
+  private readonly reapOldestInteractiveTerminals: number;
   readonly fakeResponses?: string;
   readonly recordResponses?: string;
   private readonly disableYoloMode: boolean;
@@ -1255,6 +1262,11 @@ export class Config implements McpContext, AgentLoopContext {
     }
 
     this.skipNextSpeakerCheck = params.skipNextSpeakerCheck ?? true;
+    this.maxInteractiveTerminals =
+      params.maxInteractiveTerminals ?? DEFAULT_MAX_INTERACTIVE_TERMINALS;
+    this.reapOldestInteractiveTerminals =
+      params.reapOldestInteractiveTerminals ??
+      DEFAULT_REAP_OLDEST_INTERACTIVE_TERMINALS;
     this.shellExecutionConfig = {
       terminalWidth: params.shellExecutionConfig?.terminalWidth ?? 80,
       terminalHeight: params.shellExecutionConfig?.terminalHeight ?? 24,
@@ -1264,6 +1276,8 @@ export class Config implements McpContext, AgentLoopContext {
       sandboxManager: this._sandboxManager,
       sandboxConfig: this.sandbox,
       backgroundCompletionBehavior: this.shellBackgroundCompletionBehavior,
+      maxInteractiveTerminals: this.maxInteractiveTerminals,
+      reapOldestInteractiveTerminals: this.reapOldestInteractiveTerminals,
     };
     this.truncateToolOutputThreshold =
       params.truncateToolOutputThreshold ??
@@ -3422,6 +3436,14 @@ export class Config implements McpContext, AgentLoopContext {
 
   getShellToolInactivityTimeout(): number {
     return this.shellToolInactivityTimeout;
+  }
+
+  getMaxInteractiveTerminals(): number {
+    return this.maxInteractiveTerminals;
+  }
+
+  getReapOldestInteractiveTerminals(): number {
+    return this.reapOldestInteractiveTerminals;
   }
 
   getShellExecutionConfig(): ShellExecutionConfig {

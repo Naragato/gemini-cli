@@ -1018,6 +1018,9 @@ export async function loadCliConfig(
     shellToolInactivityTimeout: settings.tools?.shell?.inactivityTimeout,
     enableShellOutputEfficiency:
       settings.tools?.shell?.enableShellOutputEfficiency ?? true,
+    maxInteractiveTerminals: settings.tools?.shell?.maxInteractiveTerminals,
+    reapOldestInteractiveTerminals:
+      settings.tools?.shell?.reapOldestInteractiveTerminals,
     skipNextSpeakerCheck: settings.model?.skipNextSpeakerCheck,
     truncateToolOutputThreshold: settings.tools?.truncateToolOutputThreshold,
     eventEmitter: coreEvents,

@@ -48,6 +48,19 @@ const { Terminal } = pkg;
 
 const MAX_CHILD_PROCESS_BUFFER_SIZE = 16 * 1024 * 1024; // 16MB
 
+const DEFAULT_MAX_INTERACTIVE_TERMINALS = 25;
+const DEFAULT_REAP_OLDEST_INTERACTIVE_TERMINALS = 10;
+
+const INTERACTIVE_PTY_CAP_ERROR_MESSAGE =
+  'Cannot start a new interactive shell: the maximum number of concurrent PTY-backed terminals has been reached and reaping the oldest terminals did not free a slot. Close existing interactive shells or increase tools.shell.maxInteractiveTerminals and tools.shell.reapOldestInteractiveTerminals in your settings.';
+
+export class InteractivePtyCapError extends Error {
+  constructor() {
+    super(INTERACTIVE_PTY_CAP_ERROR_MESSAGE);
+    this.name = 'InteractivePtyCapError';
+  }
+}
+
 /**
  * An environment variable that is set for shell executions. This can be used
  * by downstream executables and scripts to identify that they were executed
@@ -105,6 +118,8 @@ export interface ShellExecutionConfig {
   backgroundCompletionBehavior?: 'inject' | 'notify' | 'silent';
   originalCommand?: string;
   sessionId?: string;
+  maxInteractiveTerminals?: number;
+  reapOldestInteractiveTerminals?: number;
 }
 
 /**
@@ -114,12 +129,13 @@ export type ShellOutputEvent = ExecutionOutputEvent;
 
 export type DestroyablePty = IPty & { destroy?: () => void };
 
-interface ActivePty {
+export interface ActivePty {
   ptyProcess: DestroyablePty;
   headlessTerminal: pkg.Terminal;
   maxSerializedLines?: number;
   command: string;
   sessionId?: string;
+  createdAt: number;
 }
 
 interface ActiveChildProcess {
@@ -338,7 +354,10 @@ export class ShellExecutionService {
             shellExecutionConfig,
             ptyInfo,
           );
-        } catch {
+        } catch (err) {
+          if (err instanceof InteractivePtyCapError) {
+            throw err;
+          }
           // Fallback to child_process
         }
       }
@@ -877,6 +896,33 @@ export class ShellExecutionService {
     this.activePtys.delete(pid);
   }
 
+  private static enforcePtyCap(maxTerminals: number, reapCount: number): void {
+    if (maxTerminals <= 0) {
+      return;
+    }
+    if (this.activePtys.size < maxTerminals) {
+      return;
+    }
+
+    const entries = Array.from(this.activePtys.entries()).sort(
+      (a, b) => a[1].createdAt - b[1].createdAt,
+    );
+    const effectiveReapCount = Math.max(0, reapCount);
+    const victims = entries.slice(0, effectiveReapCount);
+
+    for (const [pid] of victims) {
+      this.cleanupPtyEntry(pid);
+    }
+
+    if (this.activePtys.size >= maxTerminals) {
+      throw new InteractivePtyCapError();
+    }
+  }
+
+  static seedActivePtyForTest(pid: number, entry: ActivePty): void {
+    this.activePtys.set(pid, entry);
+  }
+
   private static async executeWithPty(
     commandToExecute: string,
     cwd: string,
@@ -889,6 +935,15 @@ export class ShellExecutionService {
       // This should not happen, but as a safeguard...
       throw new Error('PTY implementation not found');
     }
+
+    const maxTerminals =
+      shellExecutionConfig.maxInteractiveTerminals ??
+      DEFAULT_MAX_INTERACTIVE_TERMINALS;
+    const reapCount =
+      shellExecutionConfig.reapOldestInteractiveTerminals ??
+      DEFAULT_REAP_OLDEST_INTERACTIVE_TERMINALS;
+    ShellExecutionService.enforcePtyCap(maxTerminals, reapCount);
+
     let spawnedPty: DestroyablePty | undefined;
     let cmdCleanup: (() => void) | undefined;
 
@@ -940,6 +995,7 @@ export class ShellExecutionService {
         maxSerializedLines: shellExecutionConfig.maxSerializedLines,
         command: shellExecutionConfig.originalCommand ?? commandToExecute,
         sessionId: shellExecutionConfig.sessionId,
+        createdAt: Date.now(),
       });
 
       const result = ExecutionLifecycleService.attachExecution(ptyPid, {
